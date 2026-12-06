@@ -16,6 +16,7 @@ single js file (9 kB) · npm pkg 5 kB compressed
 - dark mode support (follows system preference)
 - smart numeric file sorting: numeric runs compare by value, so `file2` before `file10` and `1.0.10` before `1.0.11`
 - supports various media formats (video/audio viewing in browser)
+- HTTP byte ranges, so a video or audio player can seek and a download can resume (`206` slice, `416` past the end)
 - UTF-8 charset support for text files (markdown, txt, etc.)
 - HEAD method support (check file size and last modified time)
 - CORS support with an origin allowlist (`--cors=<origin>`), or any origin (`--cors`, unsafe)
@@ -75,6 +76,7 @@ npx serve-lite --symlink=outside 8100 public
 
 - Bare `--cors` allows any origin, so every website the user visits can read responses from this server. Pass an origin where possible (`--cors=https://app.example.com`), and repeat the flag for several origins.
 - `--cors-private-network` answers Chrome's Private Network Access preflight with `Access-Control-Allow-Private-Network: true`, for a public page that calls this address; it needs `--cors` to have any effect.
+- `Accept-Ranges: bytes` is sent with every file; one slice gets `206` and `Content-Range` (`bytes=a-b`, `bytes=a-`, `bytes=-N`, end clamped to the last byte, impossible start `416`). Multi-range and malformed headers fall back to the whole file as `200`.
 - A symlink is resolved before it is served, so "outside the root" refers to where it finally points, not where the link sits.
 - A link inside the root that points outside it is refused in the default scope, which `--symlink=inside` spells out (`404 Escape above root`). `--symlink=outside` allows it and prints `symlinks outside <root> are served` at startup, with `<root>` resolved so the line names the boundary actually enforced. An out-of-scope link is listed as `[L] … (outside root)`, so the listing does not offer a path the server refuses.
 - A dangling symlink has no target to resolve: a directory listing marks it as a broken symlink, and requesting it answers `404 File not found`.

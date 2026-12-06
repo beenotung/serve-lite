@@ -300,6 +300,75 @@ function statToType(stat) {
   if (stat.isSocket()) return 'S'
 }
 
+// The length is the slice's, not the file's; Content-Range names both.
+function partialRange(start, end, total) {
+  return {
+    status: 206,
+    start,
+    end,
+    length: end - start + 1,
+    contentRange: `bytes ${start}-${end}/${total}`,
+  }
+}
+
+// The '*/size' form is what tells a client that its offset is past the file,
+// and it is still sent when the file is empty: the client learns the real size.
+function unsatisfiableRange(total) {
+  return { status: 416, contentRange: `bytes */${total}` }
+}
+
+// Multi-range and malformed headers are ignored on purpose: no
+// multipart/byteranges here, so the client gets the whole file as 200.
+function planByteRange(header, size) {
+  let total = Number.isSafeInteger(size) && size > 0 ? size : 0
+  let value = Array.isArray(header) ? header.join(',') : header
+  if (value === undefined) return { status: 200 }
+  let text = value.trim()
+  let equals = text.indexOf('=')
+  if (equals === -1) return { status: 200 }
+  if (text.slice(0, equals).trim().toLowerCase() !== 'bytes') {
+    return { status: 200 }
+  }
+  let spec = text.slice(equals + 1).trim()
+  if (spec === '' || spec.includes(',')) return { status: 200 }
+  let match = /^(\d*)-(\d*)$/.exec(spec)
+  if (!match) return { status: 200 }
+  let firstText = match[1]
+  let lastText = match[2]
+  // '-' names neither end, so there is no slice to plan from it
+  if (firstText === '' && lastText === '') return { status: 200 }
+  // 'bytes=-N' is the last N bytes. 'bytes=-0' asks for a zero-length tail,
+  // which no reply can satisfy, so it is 416 rather than the whole file.
+  if (firstText === '') {
+    let suffix = BigInt(lastText)
+    if (suffix === 0n || total === 0) return unsatisfiableRange(total)
+    let start = suffix >= BigInt(total) ? 0 : total - Number(suffix)
+    return partialRange(start, total - 1, total)
+  }
+  // BigInt keeps a huge offset exact, so it stays comparable with the file size.
+  let first = BigInt(firstText)
+  if (first >= BigInt(total)) return unsatisfiableRange(total)
+  if (lastText === '') return partialRange(Number(first), total - 1, total)
+  let last = BigInt(lastText)
+  // 'bytes=5-2' is malformed, not past the end, so it is ignored, not 416.
+  if (last < first) return { status: 200 }
+  let end = last >= BigInt(total - 1) ? total - 1 : Number(last)
+  return partialRange(Number(first), end, total)
+}
+
+// A weak ETag is accepted here on purpose. This server's validator is the
+// mtime, so RFC 9110 13.1.5 (no weak validators for If-Range) would make
+// resume impossible; the mtime still changes when the file does. A mismatch
+// answers the whole file, since a 206 would splice two versions at one offset.
+function ifRangeMatches(header, stat) {
+  if (header === undefined) return true
+  let value = header.trim()
+  if (value.startsWith('"') || value.startsWith('W/')) {
+    return value.replace(/^W\//i, '') === String(stat.mtime.getTime())
+  }
+  return value === stat.mtime.toUTCString()
+}
+
 async function main() {
   let port = await getPort()
   let server = http.createServer((req, res) => {
@@ -412,33 +481,66 @@ async function main() {
             res.end()
             break
           }
-          res.setHeader('Content-Length', stat.size)
+          // A slice counts bytes of the file itself: no response here is ever
+          // compressed, since this server never negotiates Content-Encoding.
+          let range = req.headers.range
+          if (
+            range !== undefined &&
+            !ifRangeMatches(req.headers['if-range'], stat)
+          ) {
+            range = undefined
+          }
+          let plan = planByteRange(range, stat.size)
+          // statusCode, not writeHead: headers stay unsent until the first
+          // body write, so an open failure is a 500, not a truncated 206.
+          res.statusCode = plan.status
           res.setHeader('Last-Modified', stat.mtime.toUTCString())
           res.setHeader('ETag', `W/${stat.mtime.getTime()}`)
+          res.setHeader('Accept-Ranges', 'bytes')
           let ext = path.extname(filename)
           let contentType = contentTypes[ext]
           if (contentType) {
             res.setHeader('Content-Type', contentType)
           }
+          // 416 names the size but has no body, so it sets no Content-Length.
+          if (plan.status === 416) {
+            res.setHeader('Content-Range', plan.contentRange)
+            res.end()
+            break
+          }
+          if (plan.status === 206) {
+            res.setHeader('Content-Range', plan.contentRange)
+          }
+          res.setHeader(
+            'Content-Length',
+            plan.status === 206 ? plan.length : stat.size,
+          )
           if (req.method === 'HEAD') {
             res.end()
-          } else {
-            // The file can pass the checks above and still fail to open
-            // (chmod 000, removed in between, EACCES on a network mount).
-            // An unhandled 'error' here would kill the whole server, so answer
-            // with a 500 when the headers are still ours to send.
-            let stream = fs.createReadStream(file)
-            stream.on('error', error => {
-              if (res.headersSent) {
-                res.destroy()
-                return
-              }
-              // the length of the file never sent would truncate the reply
-              res.removeHeader('Content-Length')
-              end(res, 500, String(error))
-            })
-            stream.pipe(res)
+            break
           }
+          // The file can pass the checks above and still fail to open
+          // (chmod 000, removed in between, EACCES on a network mount).
+          // An unhandled 'error' here would kill the whole server, so answer
+          // with a 500 when the headers are still ours to send.
+          let stream = fs.createReadStream(
+            file,
+            plan.status === 206
+              ? { start: plan.start, end: plan.end }
+              : undefined,
+          )
+          stream.on('error', error => {
+            if (res.headersSent) {
+              res.destroy()
+              return
+            }
+            // the length of the file never sent would truncate the reply, and a
+            // Content-Range would name a slice that this 500 does not carry
+            res.removeHeader('Content-Length')
+            res.removeHeader('Content-Range')
+            end(res, 500, String(error))
+          })
+          stream.pipe(res)
           break
         }
         case 'OPTIONS': {

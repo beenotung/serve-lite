@@ -10,6 +10,7 @@ let { once } = require('events')
 let serverFile = path.join(__dirname, '..', 'server.js')
 let port = 18471
 let ampName = 'amp&lt;x&copy.txt'
+let rangeBody = '0123456789'
 let tmp, root, child, url
 
 // the cli takes the port and the root as plain arguments and prints one banner
@@ -78,6 +79,10 @@ test.before(async () => {
   let secret = path.join(root, 'secret.txt')
   fs.copyFileSync(path.join(root, 'hello.txt'), secret)
   fs.chmodSync(secret, 0o000)
+  // a known size for the range cases, and an empty file so a range on zero
+  // bytes can be shown to be unsatisfiable rather than an empty 206
+  fs.writeFileSync(path.join(root, 'range.txt'), rangeBody)
+  fs.writeFileSync(path.join(root, 'empty.txt'), '')
   child = await launch(port, root)
   url = `http://localhost:${port}`
 })
@@ -281,9 +286,179 @@ test('an unreadable file answers 500 and leaves the server alive', async t => {
   let res = await fetch(url + '/secret.txt')
   assert.equal(res.status, 500)
   assert.match(await res.text(), /EACCES|permission denied/)
+  // a slice fails to open the same way, and its 500 must not keep the
+  // Content-Range of the slice it did not send
+  let partial = await fetch(url + '/secret.txt', {
+    headers: { range: 'bytes=0-1' },
+  })
+  assert.equal(partial.status, 500)
+  assert.equal(partial.headers.get('content-range'), null)
+  assert.match(await partial.text(), /EACCES|permission denied/)
   // the point of the fix: the process survived, so the next request is served
   let next = await fetch(url + '/hello.txt')
   assert.equal(next.status, 200)
   assert.equal(await next.text(), 'hello from the fixture root\n')
   assert.equal(child.exitCode, null, 'the server is still running')
+})
+
+// Byte ranges are what lets a <video> seek and a download resume, so each case
+// compares the body with the bytes asked for: a 206 that still sends the whole
+// file would pass a status-only check.
+function rangeGet(range, extraHeaders = {}) {
+  return fetch(url + '/range.txt', { headers: { range, ...extraHeaders } })
+}
+
+test('a file response advertises byte ranges', async () => {
+  let res = await fetch(url + '/range.txt')
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get('accept-ranges'), 'bytes')
+  assert.equal(res.headers.get('content-length'), String(rangeBody.length))
+  assert.equal(res.headers.get('content-range'), null)
+  assert.equal(await res.text(), rangeBody)
+})
+
+test('a range request answers 206 with the slice', async () => {
+  let res = await rangeGet('bytes=2-5')
+  assert.equal(res.status, 206)
+  assert.equal(res.headers.get('content-range'), 'bytes 2-5/10')
+  assert.equal(res.headers.get('content-length'), '4')
+  assert.equal(res.headers.get('accept-ranges'), 'bytes')
+  assert.equal(await res.text(), '2345')
+})
+
+test('an open-ended range runs to the last byte', async () => {
+  let res = await rangeGet('bytes=7-')
+  assert.equal(res.status, 206)
+  assert.equal(res.headers.get('content-range'), 'bytes 7-9/10')
+  assert.equal(await res.text(), '789')
+})
+
+test('a suffix range keeps the last n bytes', async () => {
+  let res = await rangeGet('bytes=-4')
+  assert.equal(res.status, 206)
+  assert.equal(res.headers.get('content-range'), 'bytes 6-9/10')
+  assert.equal(await res.text(), '6789')
+  // a suffix longer than the file is the whole file, not an error
+  let whole = await rangeGet('bytes=-40')
+  assert.equal(whole.status, 206)
+  assert.equal(whole.headers.get('content-range'), 'bytes 0-9/10')
+  assert.equal(await whole.text(), rangeBody)
+})
+
+test('an end past the file is clamped to the last byte', async () => {
+  let res = await rangeGet('bytes=8-100')
+  assert.equal(res.status, 206)
+  assert.equal(res.headers.get('content-range'), 'bytes 8-9/10')
+  assert.equal(res.headers.get('content-length'), '2')
+  assert.equal(await res.text(), '89')
+})
+
+test('a start at or past the size answers 416 with the size', async () => {
+  for (let range of ['bytes=10-', 'bytes=10-20']) {
+    let res = await rangeGet(range)
+    assert.equal(res.status, 416, range)
+    assert.equal(res.headers.get('content-range'), 'bytes */10', range)
+    assert.equal(res.headers.get('accept-ranges'), 'bytes', range)
+    assert.equal(await res.text(), '', range)
+  }
+})
+
+test('any range on an empty file is unsatisfiable', async () => {
+  for (let range of ['bytes=0-', 'bytes=-1']) {
+    let res = await fetch(url + '/empty.txt', { headers: { range } })
+    assert.equal(res.status, 416, range)
+    assert.equal(res.headers.get('content-range'), 'bytes */0', range)
+    assert.equal(await res.text(), '', range)
+  }
+})
+
+// RFC 9110 section 14.1.2: a suffix of zero names no byte, so it is an
+// unsatisfiable range rather than the whole file
+test('a suffix of zero answers 416, not the whole file', async () => {
+  let res = await rangeGet('bytes=-0')
+  assert.equal(res.status, 416)
+  assert.equal(res.headers.get('content-range'), 'bytes */10')
+})
+
+test('a malformed range header is ignored', async () => {
+  for (let range of [
+    'bytes=',
+    'bytes=abc',
+    'bytes=1-2-3',
+    'bytes=--1',
+    'items=0-1',
+    '0-1',
+  ]) {
+    let res = await rangeGet(range)
+    assert.equal(res.status, 200, range)
+    assert.equal(res.headers.get('content-range'), null, range)
+    assert.equal(await res.text(), rangeBody, range)
+  }
+})
+
+// multipart/byteranges is deliberately not implemented: the client gets a
+// complete body it can use instead of a framing this server would have to
+// invent, and the header is ignored rather than honoured partially
+test('a multi-range request is served as the whole file', async () => {
+  for (let range of ['bytes=0-1,5-6', 'bytes=0-1,']) {
+    let res = await rangeGet(range)
+    assert.equal(res.status, 200, range)
+    assert.equal(res.headers.get('content-range'), null, range)
+    assert.equal(await res.text(), rangeBody, range)
+  }
+})
+
+// 'bytes=5-2' is an invalid range-spec, not an offset past the end, so it is
+// ignored like any other malformed header instead of answered with 416
+test('a range that ends before it starts is ignored', async () => {
+  let res = await rangeGet('bytes=5-2')
+  assert.equal(res.status, 200)
+  assert.equal(await res.text(), rangeBody)
+})
+
+test('HEAD mirrors the range status and headers without a body', async () => {
+  let full = await fetch(url + '/range.txt', { method: 'HEAD' })
+  assert.equal(full.status, 200)
+  assert.equal(full.headers.get('accept-ranges'), 'bytes')
+  assert.equal(full.headers.get('content-length'), String(rangeBody.length))
+  assert.equal(await full.text(), '')
+
+  let partial = await fetch(url + '/range.txt', {
+    method: 'HEAD',
+    headers: { range: 'bytes=2-5' },
+  })
+  assert.equal(partial.status, 206)
+  assert.equal(partial.headers.get('content-range'), 'bytes 2-5/10')
+  assert.equal(partial.headers.get('content-length'), '4')
+  assert.equal(await partial.text(), '')
+
+  let unsatisfiable = await fetch(url + '/range.txt', {
+    method: 'HEAD',
+    headers: { range: 'bytes=10-' },
+  })
+  assert.equal(unsatisfiable.status, 416)
+  assert.equal(unsatisfiable.headers.get('content-range'), 'bytes */10')
+  assert.equal(await unsatisfiable.text(), '')
+})
+
+// If-Range keeps a resumed slice only while the file it was cut from is still
+// the same entity; a stale validator must fall back to the whole file, not
+// splice the old offset into the new bytes.
+test('If-Range falls back to the whole file when the validator is stale', async () => {
+  let first = await fetch(url + '/range.txt')
+  let etag = first.headers.get('etag')
+  let lastModified = first.headers.get('last-modified')
+  await first.text()
+
+  let fresh = await rangeGet('bytes=2-5', { 'if-range': etag })
+  assert.equal(fresh.status, 206)
+  assert.equal(await fresh.text(), '2345')
+  let byDate = await rangeGet('bytes=2-5', { 'if-range': lastModified })
+  assert.equal(byDate.status, 206)
+  assert.equal(await byDate.text(), '2345')
+
+  let stale = await rangeGet('bytes=2-5', { 'if-range': 'W/1' })
+  assert.equal(stale.status, 200)
+  assert.equal(stale.headers.get('content-range'), null)
+  assert.equal(await stale.text(), rangeBody)
 })

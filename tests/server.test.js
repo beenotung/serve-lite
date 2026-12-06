@@ -11,6 +11,17 @@ let serverFile = path.join(__dirname, '..', 'server.js')
 let port = 18471
 let ampName = 'amp&lt;x&copy.txt'
 let rangeBody = '0123456789'
+// not real media files: each case pins one extension-to-type mapping
+let mediaCases = [
+  ['clip.m4a', 'audio/mp4'],
+  ['clip.ogg', 'audio/ogg'],
+  ['clip.flac', 'audio/flac'],
+  ['clip.mov', 'video/quicktime'],
+  ['clip.m4v', 'video/mp4'],
+  ['clip.mkv', 'video/x-matroska'],
+  ['image.avif', 'image/avif'],
+  ['image.apng', 'image/apng'],
+]
 let tmp, root, child, url
 
 // the cli takes the port and the root as plain arguments and prints one banner
@@ -83,6 +94,9 @@ test.before(async () => {
   // bytes can be shown to be unsatisfiable rather than an empty 206
   fs.writeFileSync(path.join(root, 'range.txt'), rangeBody)
   fs.writeFileSync(path.join(root, 'empty.txt'), '')
+  for (let [file] of mediaCases) {
+    fs.writeFileSync(path.join(root, file), 'media bytes\n')
+  }
   child = await launch(port, root)
   url = `http://localhost:${port}`
 })
@@ -98,16 +112,17 @@ test.after(async () => {
   if (tmp) fs.rmSync(tmp, { recursive: true, force: true })
 })
 
-for (let [file, body] of [
+for (let [file, body, contentType = 'text/plain; charset=utf-8'] of [
   ['hello.txt', 'hello from the fixture root\n'],
   ['sub/inner.txt', 'inner file of the sub folder\n'],
   ['with space.txt', 'the name has a space\n'],
   [ampName, 'the name has an ampersand\n'],
+  ...mediaCases.map(([name, type]) => [name, 'media bytes\n', type]),
 ]) {
   test(`GET /${file} serves it`, async () => {
     let res = await fetch(url + '/' + encodeURI(file))
     assert.equal(res.status, 200)
-    assert.equal(res.headers.get('content-type'), 'text/plain; charset=utf-8')
+    assert.equal(res.headers.get('content-type'), contentType)
     assert.equal(await res.text(), body)
   })
 }
